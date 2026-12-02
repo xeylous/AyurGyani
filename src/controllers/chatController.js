@@ -2,7 +2,9 @@ import fs from "fs";
 import path from "path";
 import { processAgentMessage } from "../core/agent.js";
 import { sessionStore } from "../memory/sessionStore.js";
-import { readRecentTraces, getTraceMetrics } from "../logging/logger.js";
+import { readRecentTraces, getTraceMetrics, logEmitter } from "../logging/logger.js";
+import { DASHBOARD_HTML } from "../logging/dashboardHtml.js";
+import { runEvalSuite } from "../../evals/runEvals.js";
 
 /**
  * Handle POST /chat requests
@@ -103,4 +105,58 @@ export function handleGetEvals(req, res) {
     recentLogsCount: recentLogs.length,
     recentLogs
   });
+}
+
+/**
+ * Handle POST /evals/run endpoint (triggers offline or live eval suite on demand)
+ */
+export async function handleRunEvals(req, res, next) {
+  try {
+    const mode = req.body?.mode === "live" ? "live" : "offline";
+    const report = await runEvalSuite({ isLiveMode: mode === "live" });
+    res.json({
+      success: true,
+      report
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Handle GET /logs/stream endpoint (Server-Sent Events stream for live logs & traces)
+ */
+export function handleStreamLogs(req, res) {
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  res.flushHeaders?.();
+
+  const onTrace = trace => {
+    res.write(`event: trace\ndata: ${JSON.stringify(trace)}\n\n`);
+  };
+  const onLog = entry => {
+    res.write(`event: log\ndata: ${JSON.stringify(entry)}\n\n`);
+  };
+
+  logEmitter.on("trace", onTrace);
+  logEmitter.on("log", onLog);
+
+  const heartbeat = setInterval(() => {
+    res.write(": heartbeat\n\n");
+  }, 15000);
+
+  req.on("close", () => {
+    clearInterval(heartbeat);
+    logEmitter.off("trace", onTrace);
+    logEmitter.off("log", onLog);
+  });
+}
+
+/**
+ * Handle GET /dashboard endpoint (interactive HTML UI for evals & live logs)
+ */
+export function handleDashboard(req, res) {
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.send(DASHBOARD_HTML);
 }

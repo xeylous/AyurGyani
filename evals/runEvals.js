@@ -1,5 +1,6 @@
 import fs from "fs";
 import path from "path";
+import { fileURLToPath } from "url";
 import { executeTool } from "../src/tools/index.js";
 import { processAgentMessage } from "../src/core/agent.js";
 import { sessionStore } from "../src/memory/sessionStore.js";
@@ -10,9 +11,7 @@ const DATASET_PATH = path.resolve(process.cwd(), "evals", "dataset.json");
 const RESULTS_DIR = path.resolve(process.cwd(), "evals", "results");
 const LATEST_REPORT_PATH = path.join(RESULTS_DIR, "latest.json");
 
-const isLiveMode = process.argv.includes("--live");
-
-async function run() {
+export async function runEvalSuite({ isLiveMode = false } = {}) {
   const dataset = JSON.parse(fs.readFileSync(DATASET_PATH, "utf-8"));
   const results = [];
   const evalRunId = `eval_${Date.now()}`;
@@ -94,10 +93,18 @@ async function run() {
   console.log(`\n📊 Summary: ${passed}/${total} passed (${passRate}%) | Avg Latency: ${avgLatencyMs}ms`);
   console.log(`📄 Report saved to: ${LATEST_REPORT_PATH}\n`);
 
-  process.exit(passed === total ? 0 : 1);
+  return report;
 }
 
-run().catch(err => {
-  console.error("❌ Eval runner crashed:", err);
-  process.exit(1);
-});
+const isCliEntry = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isCliEntry) {
+  const isLiveMode = process.argv.includes("--live");
+  runEvalSuite({ isLiveMode })
+    .then(report => {
+      process.exit(report.summary.passed === report.summary.total ? 0 : 1);
+    })
+    .catch(err => {
+      console.error("❌ Eval runner crashed:", err);
+      process.exit(1);
+    });
+}

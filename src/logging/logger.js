@@ -1,9 +1,12 @@
 import fs from "fs";
 import path from "path";
 import crypto from "crypto";
+import { EventEmitter } from "events";
 
 const LOG_DIR = path.resolve(process.cwd(), "logs");
 const TRACE_FILE = path.join(LOG_DIR, "agent-traces.jsonl");
+
+export const logEmitter = new EventEmitter();
 
 function ensureLogDir() {
   if (!fs.existsSync(LOG_DIR)) {
@@ -37,6 +40,7 @@ export function logEvent(level, event, data = {}) {
   } else {
     console.log(line);
   }
+  logEmitter.emit("log", entry);
   return entry;
 }
 
@@ -56,6 +60,7 @@ export function logAgentTrace(trace) {
     console.warn("⚠️ Failed to write agent trace:", err.message);
   }
 
+  logEmitter.emit("trace", record);
   return record;
 }
 
