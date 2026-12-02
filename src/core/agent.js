@@ -4,6 +4,8 @@ import { config } from "../config/env.js";
 import { SYSTEM_AGENT_PROMPT } from "./prompts.js";
 import { groqToolDeclarations, toolDeclarations, executeTool } from "../tools/index.js";
 import { sessionStore } from "../memory/sessionStore.js";
+import { createTraceId, logEvent, logAgentTrace } from "../logging/logger.js";
+import { detectPromptInjection, sanitizeToolOutput } from "../security/promptGuard.js";
 
 // Initialize LLM Clients
 let groqClient = null;
@@ -28,10 +30,13 @@ if (config.googleApiKey) {
 const PREFERRED_GROQ_MODELS = [
   "llama-3.3-70b-versatile",
   "llama-3.1-70b-versatile",
+  "qwen/qwen3.8-27b",
   "llama-3.1-8b-instant",
   "mixtral-8x7b-32768",
   "gemma2-9b-it"
 ];
+
+const EXCLUDED_GROQ_MODEL_PATTERN = /whisper|tts|guard|safeguard|embed/i;
 
 let cachedActiveGroqModels = null;
 let lastModelFetchTime = 0;
@@ -50,7 +55,7 @@ async function getGroqCandidateModels(groq) {
     const response = await groq.models.list();
     const activeModelIds = new Set(
       (response.data || [])
-        .filter(m => m.active !== false)
+        .filter(m => m.active !== false && !EXCLUDED_GROQ_MODEL_PATTERN.test(m.id))
         .map(m => m.id)
     );
 
@@ -71,13 +76,57 @@ async function getGroqCandidateModels(groq) {
 /**
  * Process a user message through the Enterprise Agentic Engine using Groq with Failover
  */
-export async function processAgentMessage(userId, userMessage) {
+export async function processAgentMessage(userId, userMessage, options = {}) {
+  const traceId = options.traceId || createTraceId();
+  const startTime = Date.now();
   const session = await sessionStore.getSession(userId);
   const executedTools = [];
+  const failoverAttempts = [];
+  const tokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+
+  const finalizeResult = (payload, status = "ok") => {
+    const latencyMs = Date.now() - startTime;
+    if (!options.skipTraceLog) {
+      logAgentTrace({
+        traceId,
+        userId,
+        userMessage,
+        modelUsed: payload.modelUsed,
+        failoverAttempts,
+        toolsExecuted: executedTools.map(t => ({
+          toolName: t.toolName,
+          durationMs: t.durationMs,
+          success: t.result?.success !== false
+        })),
+        tokenUsage,
+        latencyMs,
+        replyLength: (payload.reply || "").length,
+        status
+      });
+    }
+    return { ...payload, traceId, latencyMs, tokenUsage };
+  };
 
   // Direct Agentic Loop Execution (Bypass legacy name interrogation steps)
   if (session.step === "greet" || session.step === "ask_name" || session.step === "ask_problem") {
     await sessionStore.updateSession(userId, { step: "conversation" });
+  }
+
+  // Prompt Injection Guardrail (blocks instruction overrides, prompt leaks, and delimiter spoofing)
+  const injectionCheck = detectPromptInjection(userMessage);
+  if (injectionCheck.blocked) {
+    logEvent("warn", "security_prompt_injection_blocked", {
+      traceId,
+      userId,
+      reason: injectionCheck.reason
+    });
+    const refusal = "Namaste 🙏 I can only assist with Ayurvedic wellness, herbs, dosha balance, and batch traceability. How may I help you with your health today? 🌿";
+    return finalizeResult({
+      reply: refusal,
+      step: session.step,
+      toolsExecuted: [],
+      modelUsed: "Prompt Guardrail"
+    }, "blocked");
   }
 
   // Check for session exit keywords -> Delete session document from MongoDB upon chat end
@@ -86,7 +135,7 @@ export async function processAgentMessage(userId, userMessage) {
     if (lower.includes("thank you") || lower.includes("thanks") || lower.includes("bye")) {
       const farewell = `You're most welcome, ${session.name || "friend"} 🌿 Wishing you peace, balance, and good health. Take care 💚`;
       await sessionStore.deleteSession(userId);
-      return { reply: farewell, step: undefined, toolsExecuted: [], modelUsed: "Static Goodbye" };
+      return finalizeResult({ reply: farewell, step: undefined, toolsExecuted: [], modelUsed: "Static Goodbye" });
     }
   }
 
@@ -115,18 +164,22 @@ export async function processAgentMessage(userId, userMessage) {
       for (const targetModel of candidateModels) {
         try {
           console.log(`🚀 Executing Agentic Loop on Groq Model: '${targetModel}'...`);
-          const result = await runGroqAgenticLoop(groqClient, targetModel, session, executedTools, userId);
-          return {
+          const result = await runGroqAgenticLoop(groqClient, targetModel, session, executedTools, userId, tokenUsage, traceId);
+          return finalizeResult({
             reply: result.reply,
             step: session.step,
             toolsExecuted: executedTools,
             modelUsed: `Groq (${targetModel})`
-          };
+          });
         } catch (modelErr) {
+          failoverAttempts.push({ model: targetModel, error: modelErr.message });
+          logEvent("warn", "groq_model_failover", { traceId, model: targetModel, error: modelErr.message });
           console.warn(`⚠️ Groq Model '${targetModel}' failed: ${modelErr.message}. Attempting failover to next model...`);
         }
       }
     } catch (groqErr) {
+      failoverAttempts.push({ model: "groq_client", error: groqErr.message });
+      logEvent("error", "groq_engine_failure", { traceId, error: groqErr.message });
       console.error("❌ Groq Engine Failure:", groqErr.message);
     }
   }
@@ -135,32 +188,34 @@ export async function processAgentMessage(userId, userMessage) {
   if (geminiModel) {
     console.log("⚡ Fallback: Executing via Google Gemini 2.5 Flash...");
     try {
-      const result = await runGeminiAgenticLoop(geminiModel, session, executedTools, userId);
-      return {
+      const result = await runGeminiAgenticLoop(geminiModel, session, executedTools, userId, tokenUsage, traceId);
+      return finalizeResult({
         reply: result.reply,
         step: session.step,
         toolsExecuted: executedTools,
         modelUsed: "Gemini 2.5 Flash (Fallback)"
-      };
+      });
     } catch (geminiErr) {
+      failoverAttempts.push({ model: "gemini-2.5-flash", error: geminiErr.message });
+      logEvent("error", "gemini_fallback_failure", { traceId, error: geminiErr.message });
       console.error("❌ Gemini Fallback Failure:", geminiErr.message);
     }
   }
 
   // Safe Fallback if all API calls fail
   const fallbackReply = "Namaste 🌿 I am experiencing a brief connection delay, but I am here to support your health. How else may I assist you?";
-  return {
+  return finalizeResult({
     reply: fallbackReply,
     step: session.step,
     toolsExecuted: executedTools,
     modelUsed: "Emergency Safe Fallback"
-  };
+  }, "degraded");
 }
 
 /**
  * Execute Groq Function Calling & Completion Loop
  */
-async function runGroqAgenticLoop(groq, modelName, session, executedTools, userId) {
+async function runGroqAgenticLoop(groq, modelName, session, executedTools, userId, tokenUsage, traceId) {
   const messages = [
     { role: "system", content: SYSTEM_AGENT_PROMPT }
   ];
@@ -189,6 +244,12 @@ async function runGroqAgenticLoop(groq, modelName, session, executedTools, userI
       temperature: 0.6
     });
 
+    if (response.usage && tokenUsage) {
+      tokenUsage.promptTokens += response.usage.prompt_tokens || 0;
+      tokenUsage.completionTokens += response.usage.completion_tokens || 0;
+      tokenUsage.totalTokens += response.usage.total_tokens || 0;
+    }
+
     const choice = response.choices?.[0];
     const message = choice?.message;
 
@@ -208,20 +269,30 @@ async function runGroqAgenticLoop(groq, modelName, session, executedTools, userI
 
         console.log(`⚡ Groq Tool Call: '${fnName}' with args:`, fnArgs);
         
+        const toolStart = Date.now();
         let toolResult;
         try {
           toolResult = await executeTool(fnName, fnArgs);
         } catch (err) {
           toolResult = { success: false, error: err.message };
         }
+        const durationMs = Date.now() - toolStart;
 
-        executedTools.push({ toolName: fnName, args: fnArgs, result: toolResult });
+        logEvent("info", "tool_executed", {
+          traceId,
+          userId,
+          toolName: fnName,
+          durationMs,
+          success: toolResult?.success !== false
+        });
+
+        executedTools.push({ toolName: fnName, args: fnArgs, result: toolResult, durationMs });
         await sessionStore.logToolExecution(userId, fnName, fnArgs, toolResult);
 
         messages.push({
           role: "tool",
           tool_call_id: toolCall.id,
-          content: JSON.stringify(toolResult)
+          content: JSON.stringify(sanitizeToolOutput(toolResult))
         });
       }
     } else {
@@ -241,13 +312,19 @@ async function runGroqAgenticLoop(groq, modelName, session, executedTools, userI
 /**
  * Gemini Fallback Agent Loop
  */
-async function runGeminiAgenticLoop(geminiModel, session, executedTools, userId) {
+async function runGeminiAgenticLoop(geminiModel, session, executedTools, userId, tokenUsage, traceId) {
   const conversationHistory = (session.history || []).slice(-10).map(turn => ({
     role: turn.role,
     parts: turn.parts
   }));
 
   let responseResult = await geminiModel.generateContent({ contents: conversationHistory });
+  if (responseResult.response?.usageMetadata && tokenUsage) {
+    tokenUsage.promptTokens += responseResult.response.usageMetadata.promptTokenCount || 0;
+    tokenUsage.completionTokens += responseResult.response.usageMetadata.candidatesTokenCount || 0;
+    tokenUsage.totalTokens += responseResult.response.usageMetadata.totalTokenCount || 0;
+  }
+
   let candidate = responseResult.response?.candidates?.[0];
   let functionCalls = candidate?.content?.parts?.filter(p => p.functionCall).map(p => p.functionCall) || [];
 
@@ -257,12 +334,28 @@ async function runGeminiAgenticLoop(geminiModel, session, executedTools, userId)
     const functionResponseParts = [];
 
     for (const call of functionCalls) {
-      const toolResult = await executeTool(call.name, call.args);
-      executedTools.push({ toolName: call.name, args: call.args, result: toolResult });
+      const toolStart = Date.now();
+      let toolResult;
+      try {
+        toolResult = await executeTool(call.name, call.args);
+      } catch (err) {
+        toolResult = { success: false, error: err.message };
+      }
+      const durationMs = Date.now() - toolStart;
+
+      logEvent("info", "tool_executed", {
+        traceId,
+        userId,
+        toolName: call.name,
+        durationMs,
+        success: toolResult?.success !== false
+      });
+
+      executedTools.push({ toolName: call.name, args: call.args, result: toolResult, durationMs });
       await sessionStore.logToolExecution(userId, call.name, call.args, toolResult);
 
       functionResponseParts.push({
-        functionResponse: { name: call.name, response: { name: call.name, content: toolResult } }
+        functionResponse: { name: call.name, response: { name: call.name, content: sanitizeToolOutput(toolResult) } }
       });
     }
 
@@ -270,6 +363,12 @@ async function runGeminiAgenticLoop(geminiModel, session, executedTools, userId)
     conversationHistory.push({ role: "user", parts: functionResponseParts });
 
     responseResult = await geminiModel.generateContent({ contents: conversationHistory });
+    if (responseResult.response?.usageMetadata && tokenUsage) {
+      tokenUsage.promptTokens += responseResult.response.usageMetadata.promptTokenCount || 0;
+      tokenUsage.completionTokens += responseResult.response.usageMetadata.candidatesTokenCount || 0;
+      tokenUsage.totalTokens += responseResult.response.usageMetadata.totalTokenCount || 0;
+    }
+
     candidate = responseResult.response?.candidates?.[0];
     functionCalls = candidate?.content?.parts?.filter(p => p.functionCall).map(p => p.functionCall) || [];
   }

@@ -27,19 +27,24 @@ const sessionSchema = new mongoose.Schema({
 const SessionModel = mongoose.models.Session || mongoose.model("Session", sessionSchema);
 
 let isConnected = false;
+let lastFailedAttempt = 0;
+const MONGO_RETRY_COOLDOWN_MS = 60 * 1000;
 
 export async function initMongoConnection() {
   if (isConnected) return true;
   if (!config.mongoUri) return false;
+  if (Date.now() - lastFailedAttempt < MONGO_RETRY_COOLDOWN_MS) return false;
 
   try {
     console.log("🍃 Connecting to MongoDB Atlas...");
     await mongoose.connect(config.mongoUri);
     isConnected = true;
+    lastFailedAttempt = 0;
     console.log("✅ Connected to MongoDB Atlas successfully!");
     return true;
   } catch (err) {
-    console.warn("⚠️ MongoDB Connection Warning (falling back to memory store):", err.message);
+    lastFailedAttempt = Date.now();
+    console.warn("⚠️ MongoDB Connection Warning (falling back to memory store for 60s):", err.message);
     return false;
   }
 }

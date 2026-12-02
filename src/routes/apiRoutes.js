@@ -1,5 +1,5 @@
 import express from "express";
-import { handleChat, handlePing, handleHealth, handleGetSession } from "../controllers/chatController.js";
+import { handleChat, handlePing, handleHealth, handleGetSession, handleGetLogs, handleGetEvals } from "../controllers/chatController.js";
 import { validateChatRequest } from "../middleware/validate.js";
 
 const router = express.Router();
@@ -8,8 +8,10 @@ const router = express.Router();
 router.get("/ping", handlePing);
 router.get("/health", handleHealth);
 
-// Session inspection route
+// Session, Trace & Eval inspection routes
 router.get("/session/:userId", handleGetSession);
+router.get("/logs", handleGetLogs);
+router.get("/evals", handleGetEvals);
 
 // Core Agent Chat route
 router.post("/chat", validateChatRequest, handleChat);
