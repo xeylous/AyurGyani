@@ -80,10 +80,6 @@ export async function executeCheckBatchTraceability({ batchId }) {
             batchId: batchObj.batchId || cleanBatchId,
             speciesId: batchObj.speciesId || batchObj.cropName || "Ayurvedic Herb Batch",
             status: batchObj.manufacturingProcesses?.length > 0 ? "MANUFACTURING COMPLETED (Final Quality Passed)" : (batchObj.status || "VERIFIED & APPROVED"),
-            farmerName: operator,
-            labTesting: labSummary,
-            lastUpdated: (batchObj.updatedAt || new Date().toISOString()).split("T")[0],
-            certificateUrl: batchObj.certificateUrl || `${baseUrl}/verify/${cleanBatchId}`
           }
         };
       }
@@ -111,10 +107,6 @@ export async function executeCheckBatchTraceability({ batchId }) {
             batchId: dbBatch.batchId || cleanBatchId,
             speciesId: dbBatch.speciesId || dbBatch.cropName || "Ayurvedic Herb",
             status: dbBatch.status || "VERIFIED & APPROVED",
-            farmerName: dbBatch.farmerName || dbBatch.farmer || "Verified Organic Farmer",
-            labTesting: dbBatch.labStatus || "Purity 99.2%, Heavy Metal Free",
-            lastUpdated: dbBatch.lastUpdated || new Date().toISOString().split("T")[0],
-            certificateUrl: dbBatch.certificateUrl || `https://ayur-sathi.vercel.app/verify/${cleanBatchId}`
           }
         };
       }
